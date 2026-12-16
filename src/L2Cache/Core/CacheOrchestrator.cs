@@ -3,6 +3,7 @@ using L2Cache.Abstractions.Invalidation;
 using L2Cache.Abstractions.Policies;
 using L2Cache.Abstractions.Stores;
 using L2Cache.Abstractions.Telemetry;
+using L2Cache.Internal;
 using L2Cache.Logging;
 using Microsoft.Extensions.Logging;
 
@@ -23,6 +24,7 @@ public sealed class CacheOrchestrator
     private readonly ICacheInvalidationBus? _invalidationBus;
     private readonly ITelemetryProvider _telemetry;
     private readonly ILogger _logger;
+    private readonly string _nodeId;
     private long _version = Environment.TickCount64;
 
     public CacheOrchestrator(
@@ -30,14 +32,19 @@ public sealed class CacheOrchestrator
         IL2CacheStore? l2 = null,
         ICacheInvalidationBus? invalidationBus = null,
         ITelemetryProvider? telemetry = null,
-        ILogger? logger = null)
+        ILogger? logger = null,
+        CacheNodeIdentity? nodeIdentity = null)
     {
         _l1 = l1;
         _l2 = l2;
         _invalidationBus = invalidationBus;
         _telemetry = telemetry ?? new Telemetry.NoOpTelemetryProvider();
         _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+        _nodeId = (nodeIdentity ?? new CacheNodeIdentity()).Id;
     }
+
+    /// <summary>本节点标识：写入失效消息的 <c>SourceId</c>，供订阅端过滤自身消息。</summary>
+    internal string NodeId => _nodeId;
 
     #region 读管道
 
@@ -149,6 +156,8 @@ public sealed class CacheOrchestrator
     {
         var start = Stopwatch.GetTimestamp();
         var cacheName = descriptor.CacheName;
+        var traceEnabled = _logger.IsEnabled(LogLevel.Debug);
+        var telemetryEnabled = _telemetry.IsEnabled;
 
         // 1. L1（对象缓存，命中免反序列化）
         if (_l1 != null)
@@ -156,12 +165,20 @@ public sealed class CacheOrchestrator
             var l1Entry = _l1.GetValue(fullKey);
             if (l1Entry.Found)
             {
-                if (_logger.IsEnabled(LogLevel.Debug))
+                if (traceEnabled || telemetryEnabled)
                 {
-                    _logger.LogCacheHit(cacheName, "L1", fullKey, Stopwatch.GetElapsedTime(start));
+                    var elapsed = Stopwatch.GetElapsedTime(start);
+                    if (traceEnabled)
+                    {
+                        _logger.LogCacheHit(cacheName, "L1", fullKey, elapsed);
+                    }
+
+                    if (telemetryEnabled)
+                    {
+                        _telemetry.RecordCacheHit(cacheName, CacheLevel.L1, fullKey, elapsed);
+                    }
                 }
 
-                _telemetry.RecordCacheHit(cacheName, CacheLevel.L1, fullKey, Stopwatch.GetElapsedTime(start));
                 activity?.SetTag(TelemetryConstants.TagNames.Level, "L1");
 
                 return l1Entry.IsNullValue
@@ -169,12 +186,19 @@ public sealed class CacheOrchestrator
                     : CacheValue.Found((TValue)l1Entry.Value!);
             }
 
-            if (_logger.IsEnabled(LogLevel.Debug))
+            if (traceEnabled || telemetryEnabled)
             {
-                _logger.LogCacheMiss(cacheName, "L1", fullKey, Stopwatch.GetElapsedTime(start));
-            }
+                var elapsed = Stopwatch.GetElapsedTime(start);
+                if (traceEnabled)
+                {
+                    _logger.LogCacheMiss(cacheName, "L1", fullKey, elapsed);
+                }
 
-            _telemetry.RecordCacheMiss(cacheName, CacheLevel.L1, fullKey, Stopwatch.GetElapsedTime(start));
+                if (telemetryEnabled)
+                {
+                    _telemetry.RecordCacheMiss(cacheName, CacheLevel.L1, fullKey, elapsed);
+                }
+            }
         }
 
         // 2. L2（字节缓存）
@@ -183,36 +207,48 @@ public sealed class CacheOrchestrator
             var entry = await _l2.GetAsync(fullKey, cancellationToken).ConfigureAwait(false);
             if (entry.Found)
             {
-                if (_logger.IsEnabled(LogLevel.Debug))
+                if (traceEnabled || telemetryEnabled)
                 {
-                    _logger.LogCacheHit(cacheName, "L2", fullKey, Stopwatch.GetElapsedTime(start));
+                    var elapsed = Stopwatch.GetElapsedTime(start);
+                    if (traceEnabled)
+                    {
+                        _logger.LogCacheHit(cacheName, "L2", fullKey, elapsed);
+                    }
+
+                    if (telemetryEnabled)
+                    {
+                        _telemetry.RecordCacheHit(cacheName, CacheLevel.L2, fullKey, elapsed);
+                    }
                 }
 
-                _telemetry.RecordCacheHit(cacheName, CacheLevel.L2, fullKey, Stopwatch.GetElapsedTime(start));
                 activity?.SetTag(TelemetryConstants.TagNames.Level, "L2");
 
                 if (descriptor.NullValue.IsNullPayload(entry.Payload))
                 {
-                    _l1?.SetValue(fullKey, null, descriptor.Expiry.ResolveL1Ttl(descriptor.NullValue.Ttl));
+                    _l1?.SetValue(fullKey, null, descriptor.Expiry.ResolveL1Ttl(entry.RemainingTtl ?? descriptor.NullValue.Ttl));
                     return CacheValue.FoundNull<TValue>();
                 }
 
                 var value = descriptor.Serializer.Deserialize<TValue>(entry.Payload);
                 if (value != null)
                 {
-                    _l1?.SetValue(fullKey, value, descriptor.Expiry.ResolveL1Ttl(null));
+                    _l1?.SetValue(fullKey, value, descriptor.Expiry.ResolveL1Ttl(entry.RemainingTtl));
                     descriptor.TrackKey(key);
                     return CacheValue.Found(value);
                 }
             }
-            else
+            else if (traceEnabled || telemetryEnabled)
             {
-                if (_logger.IsEnabled(LogLevel.Debug))
+                var elapsed = Stopwatch.GetElapsedTime(start);
+                if (traceEnabled)
                 {
-                    _logger.LogCacheMiss(cacheName, "L2", fullKey, Stopwatch.GetElapsedTime(start));
+                    _logger.LogCacheMiss(cacheName, "L2", fullKey, elapsed);
                 }
 
-                _telemetry.RecordCacheMiss(cacheName, CacheLevel.L2, fullKey, Stopwatch.GetElapsedTime(start));
+                if (telemetryEnabled)
+                {
+                    _telemetry.RecordCacheMiss(cacheName, CacheLevel.L2, fullKey, elapsed);
+                }
             }
         }
 
@@ -246,7 +282,7 @@ public sealed class CacheOrchestrator
         }
     }
 
-    /// <summary>仅当 L2 不存在时写入（NX 模式）。写入成功后回填 L1 并广播失效。</summary>
+    /// <summary>仅当缓存不存在时写入（L2 走 NX；仅启用 L1 时在区域锁保护下检查 L1）。写入成功后回填 L1 并广播失效。</summary>
     public async Task<bool> PutIfAbsentAsync<TKey, TValue>(CacheDescriptor<TKey, TValue> descriptor, TKey key, TValue value, TimeSpan? expiry = null, CancellationToken cancellationToken = default)
         where TKey : notnull
     {
@@ -258,7 +294,7 @@ public sealed class CacheOrchestrator
 
         if (_l2 == null)
         {
-            return false;
+            return await PutIfAbsentInMemoryAsync(descriptor, key, cacheKey, fullKey, value, expiry, start, cancellationToken).ConfigureAwait(false);
         }
 
         var isNull = value is null;
@@ -266,7 +302,10 @@ public sealed class CacheOrchestrator
         var ttl = descriptor.Expiry.ResolveL2Ttl(expiry, isNull);
 
         var success = await _l2.SetAsync(fullKey, payload, ttl, onlyIfAbsent: true, cancellationToken).ConfigureAwait(false);
-        _telemetry.RecordCacheSet(descriptor.CacheName, CacheLevel.L2, cacheKey, Stopwatch.GetElapsedTime(start), payload.Length);
+        if (_telemetry.IsEnabled)
+        {
+            _telemetry.RecordCacheSet(descriptor.CacheName, CacheLevel.L2, cacheKey, Stopwatch.GetElapsedTime(start), payload.Length);
+        }
 
         if (success)
         {
@@ -282,8 +321,74 @@ public sealed class CacheOrchestrator
         return success;
     }
 
+    /// <summary>无 L2 时的 NX 写入：在区域锁保护下检查 L1 是否存在，不存在则写入。</summary>
+    private async Task<bool> PutIfAbsentInMemoryAsync<TKey, TValue>(CacheDescriptor<TKey, TValue> descriptor, TKey key, string cacheKey, string fullKey, TValue value, TimeSpan? expiry, long start, CancellationToken cancellationToken)
+        where TKey : notnull
+    {
+        if (_l1 == null)
+        {
+            return false;
+        }
+
+        var lockHandle = descriptor.Lock is null ? null : await descriptor.Lock.AcquireAsync(fullKey, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_l1.Exists(fullKey))
+            {
+                return false;
+            }
+
+            var isNull = value is null;
+            var ttl = descriptor.Expiry.ResolveL2Ttl(expiry, isNull);
+            _l1.SetValue(fullKey, value, descriptor.Expiry.ResolveL1Ttl(ttl));
+            if (!isNull)
+            {
+                descriptor.TrackKey(key);
+            }
+
+            if (_telemetry.IsEnabled)
+            {
+                _telemetry.RecordCacheSet(descriptor.CacheName, CacheLevel.L1, cacheKey, Stopwatch.GetElapsedTime(start), 0);
+            }
+
+            return true;
+        }
+        finally
+        {
+            if (lockHandle != null)
+            {
+                await lockHandle.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 后台刷新专用写回：与 <see cref="PutAsync"/> 一样持锁写 L2 + L1，但不广播失效消息。
+    /// 各节点各自刷新自己的 L1，若广播会清掉其他节点刚刷新的 L1（单节点也会被自己的消息清掉），
+    /// 导致刷新机制失效。
+    /// </summary>
+    internal async Task RefreshWriteAsync<TKey, TValue>(CacheDescriptor<TKey, TValue> descriptor, TKey key, TValue value, TimeSpan? expiry, CancellationToken cancellationToken)
+        where TKey : notnull
+    {
+        var cacheKey = descriptor.KeyBuilder.Build(key);
+        var fullKey = descriptor.BuildFullKey(cacheKey);
+
+        var lockHandle = descriptor.Lock is null ? null : await descriptor.Lock.AcquireAsync(fullKey, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await WriteAsync(descriptor, key, cacheKey, fullKey, value, expiry, cancellationToken, publishInvalidation: false).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (lockHandle != null)
+            {
+                await lockHandle.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
     /// <summary>内部写管道（无锁）：L2 写入 → L1 回填 → 失效广播。空值走空值 TTL。</summary>
-    private async Task WriteAsync<TKey, TValue>(CacheDescriptor<TKey, TValue> descriptor, TKey key, string cacheKey, string fullKey, TValue value, TimeSpan? expiry, CancellationToken cancellationToken)
+    private async Task WriteAsync<TKey, TValue>(CacheDescriptor<TKey, TValue> descriptor, TKey key, string cacheKey, string fullKey, TValue value, TimeSpan? expiry, CancellationToken cancellationToken, bool publishInvalidation = true)
         where TKey : notnull
     {
         var start = Stopwatch.GetTimestamp();
@@ -295,10 +400,20 @@ public sealed class CacheOrchestrator
         if (_l2 != null)
         {
             l2Succeeded = await _l2.SetAsync(fullKey, payload, ttl, onlyIfAbsent: false, cancellationToken).ConfigureAwait(false);
-            _telemetry.RecordCacheSet(descriptor.CacheName, CacheLevel.L2, cacheKey, Stopwatch.GetElapsedTime(start), payload.Length);
-            if (_logger.IsEnabled(LogLevel.Debug))
+            var traceEnabled = _logger.IsEnabled(LogLevel.Debug);
+            var telemetryEnabled = _telemetry.IsEnabled;
+            if (traceEnabled || telemetryEnabled)
             {
-                _logger.LogCacheSet(descriptor.CacheName, "L2", cacheKey, Stopwatch.GetElapsedTime(start), ttl, payload.Length);
+                var elapsed = Stopwatch.GetElapsedTime(start);
+                if (telemetryEnabled)
+                {
+                    _telemetry.RecordCacheSet(descriptor.CacheName, CacheLevel.L2, cacheKey, elapsed, payload.Length);
+                }
+
+                if (traceEnabled)
+                {
+                    _logger.LogCacheSet(descriptor.CacheName, "L2", cacheKey, elapsed, ttl, payload.Length);
+                }
             }
         }
 
@@ -308,7 +423,7 @@ public sealed class CacheOrchestrator
             descriptor.TrackKey(key);
         }
 
-        if (l2Succeeded)
+        if (l2Succeeded && publishInvalidation)
         {
             await PublishInvalidationAsync(descriptor, cacheKey, cancellationToken).ConfigureAwait(false);
         }
@@ -338,32 +453,72 @@ public sealed class CacheOrchestrator
 
     #region 淘汰与重载
 
-    /// <summary>移除指定 Key 的 L1 + L2 缓存，并广播失效消息。</summary>
+    /// <summary>
+    /// 移除指定 Key 的 L1 + L2 缓存，并广播失效消息。
+    /// 与写路径使用同一把锁：等待在途回源完成后再删除，避免回源写回把已删除的旧值"复活"。
+    /// </summary>
     public async Task<bool> EvictAsync<TKey, TValue>(CacheDescriptor<TKey, TValue> descriptor, TKey key, CancellationToken cancellationToken = default)
         where TKey : notnull
     {
-        var start = Stopwatch.GetTimestamp();
         var cacheKey = descriptor.KeyBuilder.Build(key);
         var fullKey = descriptor.BuildFullKey(cacheKey);
 
         using var activity = StartActivity(TelemetryConstants.ActivityNames.CacheEvict, descriptor.CacheName, cacheKey);
 
+        var lockHandle = descriptor.Lock is null ? null : await descriptor.Lock.AcquireAsync(fullKey, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await EvictCoreAsync(descriptor, key, cacheKey, fullKey, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (lockHandle != null)
+            {
+                await lockHandle.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>内部淘汰管道（无锁）：L1 移除 → L2 移除 → 失效广播。</summary>
+    private async Task<bool> EvictCoreAsync<TKey, TValue>(CacheDescriptor<TKey, TValue> descriptor, TKey key, string cacheKey, string fullKey, CancellationToken cancellationToken)
+        where TKey : notnull
+    {
+        var start = Stopwatch.GetTimestamp();
+        var traceEnabled = _logger.IsEnabled(LogLevel.Debug);
+        var telemetryEnabled = _telemetry.IsEnabled;
+
         _l1?.Remove(fullKey);
         descriptor.UntrackKey(key);
-        _telemetry.RecordCacheEvict(descriptor.CacheName, CacheLevel.L1, cacheKey, Stopwatch.GetElapsedTime(start));
-        if (_logger.IsEnabled(LogLevel.Debug))
+        if (telemetryEnabled || traceEnabled)
         {
-            _logger.LogCacheEvict(descriptor.CacheName, "L1", cacheKey, Stopwatch.GetElapsedTime(start));
+            var elapsed = Stopwatch.GetElapsedTime(start);
+            if (telemetryEnabled)
+            {
+                _telemetry.RecordCacheEvict(descriptor.CacheName, CacheLevel.L1, cacheKey, elapsed);
+            }
+
+            if (traceEnabled)
+            {
+                _logger.LogCacheEvict(descriptor.CacheName, "L1", cacheKey, elapsed);
+            }
         }
 
         var removed = false;
         if (_l2 != null)
         {
             removed = await _l2.RemoveAsync(fullKey, cancellationToken).ConfigureAwait(false);
-            _telemetry.RecordCacheEvict(descriptor.CacheName, CacheLevel.L2, cacheKey, Stopwatch.GetElapsedTime(start));
-            if (_logger.IsEnabled(LogLevel.Debug))
+            if (telemetryEnabled || traceEnabled)
             {
-                _logger.LogCacheEvict(descriptor.CacheName, "L2", cacheKey, Stopwatch.GetElapsedTime(start));
+                var elapsed = Stopwatch.GetElapsedTime(start);
+                if (telemetryEnabled)
+                {
+                    _telemetry.RecordCacheEvict(descriptor.CacheName, CacheLevel.L2, cacheKey, elapsed);
+                }
+
+                if (traceEnabled)
+                {
+                    _logger.LogCacheEvict(descriptor.CacheName, "L2", cacheKey, elapsed);
+                }
             }
 
             await PublishInvalidationAsync(descriptor, cacheKey, cancellationToken).ConfigureAwait(false);
@@ -372,7 +527,10 @@ public sealed class CacheOrchestrator
         return _l2 != null ? removed : _l1 != null;
     }
 
-    /// <summary>强制回源加载最新数据并写回缓存。需要提供 Loader。</summary>
+    /// <summary>
+    /// 强制回源加载最新数据并写回缓存（与写路径同锁）。
+    /// 数据源返回 null 时淘汰旧缓存，避免保留已删除的数据（与后台刷新语义一致）。
+    /// </summary>
     public async Task<TValue?> ReloadAsync<TKey, TValue>(CacheDescriptor<TKey, TValue> descriptor, ILoader<TKey, TValue> loader, TKey key, TimeSpan? expiry = null, CancellationToken cancellationToken = default)
         where TKey : notnull
     {
@@ -384,23 +542,38 @@ public sealed class CacheOrchestrator
 
         var start = Stopwatch.GetTimestamp();
         var cacheKey = descriptor.KeyBuilder.Build(key);
+        var fullKey = descriptor.BuildFullKey(cacheKey);
 
         using var activity = StartActivity(TelemetryConstants.ActivityNames.CacheReload, descriptor.CacheName, cacheKey);
 
-        var value = await loader.LoadAsync(key, cancellationToken).ConfigureAwait(false);
-        activity?.SetTag(TelemetryConstants.TagNames.Source, TelemetryConstants.TagValues.DataSource);
-
-        if (value != null)
+        var lockHandle = descriptor.Lock is null ? null : await descriptor.Lock.AcquireAsync(fullKey, cancellationToken).ConfigureAwait(false);
+        try
         {
-            var fullKey = descriptor.BuildFullKey(cacheKey);
-            await WriteAsync(descriptor, key, cacheKey, fullKey, value, expiry, cancellationToken).ConfigureAwait(false);
+            var value = await loader.LoadAsync(key, cancellationToken).ConfigureAwait(false);
+            activity?.SetTag(TelemetryConstants.TagNames.Source, TelemetryConstants.TagValues.DataSource);
+
+            if (value != null)
+            {
+                await WriteAsync(descriptor, key, cacheKey, fullKey, value, expiry, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await EvictCoreAsync(descriptor, key, cacheKey, fullKey, cancellationToken).ConfigureAwait(false);
+            }
+
+            var elapsed = Stopwatch.GetElapsedTime(start);
+            _logger.LogCacheReload(descriptor.CacheName, cacheKey, elapsed, expiry);
+            _telemetry.RecordDataSourceLoad(descriptor.CacheName, cacheKey, elapsed, value != null);
+
+            return value;
         }
-
-        var elapsed = Stopwatch.GetElapsedTime(start);
-        _logger.LogCacheReload(descriptor.CacheName, cacheKey, elapsed, expiry);
-        _telemetry.RecordDataSourceLoad(descriptor.CacheName, cacheKey, elapsed, value != null);
-
-        return value;
+        finally
+        {
+            if (lockHandle != null)
+            {
+                await lockHandle.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>检查缓存是否存在（L1 或 L2 任一存在即为 true）。</summary>
@@ -589,7 +762,7 @@ public sealed class CacheOrchestrator
                     if (descriptor.NullValue.IsNullPayload(entry.Payload))
                     {
                         nullHits.Add(key);
-                        _l1?.SetValue(fullKey, null, descriptor.Expiry.ResolveL1Ttl(descriptor.NullValue.Ttl));
+                        _l1?.SetValue(fullKey, null, descriptor.Expiry.ResolveL1Ttl(entry.RemainingTtl ?? descriptor.NullValue.Ttl));
                         continue;
                     }
 
@@ -597,7 +770,7 @@ public sealed class CacheOrchestrator
                     if (value != null)
                     {
                         found[key] = value;
-                        _l1?.SetValue(fullKey, value, descriptor.Expiry.ResolveL1Ttl(null));
+                        _l1?.SetValue(fullKey, value, descriptor.Expiry.ResolveL1Ttl(entry.RemainingTtl));
                         descriptor.TrackKey(key);
                     }
                 }
@@ -728,14 +901,15 @@ public sealed class CacheOrchestrator
             }
         }
 
-        // 4. 失效广播
+        // 4. 失效广播（合并为单条批量消息，避免逐 Key 发布 N 条消息）
         if (_l2 != null && successKeys.Count > 0)
         {
+            var invalidated = new List<string>(successKeys.Count);
             foreach (var (fullKey, item) in normalItems)
             {
                 if (successKeys.Contains(fullKey))
                 {
-                    await PublishInvalidationAsync(descriptor, item.CacheKey, cancellationToken).ConfigureAwait(false);
+                    invalidated.Add(item.CacheKey);
                 }
             }
 
@@ -743,15 +917,22 @@ public sealed class CacheOrchestrator
             {
                 if (successKeys.Contains(fullKey))
                 {
-                    await PublishInvalidationAsync(descriptor, cacheKey, cancellationToken).ConfigureAwait(false);
+                    invalidated.Add(cacheKey);
                 }
             }
+
+            await PublishInvalidationBatchAsync(descriptor, invalidated, cancellationToken).ConfigureAwait(false);
         }
 
         _telemetry.RecordBatchOperation(descriptor.CacheName, "batch_put", data.Count, Stopwatch.GetElapsedTime(start), successKeys.Count);
     }
 
-    /// <summary>批量移除缓存（L1 + L2），并广播失效消息。</summary>
+    /// <summary>
+    /// 批量移除缓存（L1 + L2），并广播失效消息（合并为单条批量消息）。
+    /// 与单 Key 写/删路径同锁：按 fullKey 排序依次获取各 Key 的锁后再删除，避免在途回源把已删除的旧值写回；
+    /// 排序保证并发批量操作不会互相死锁。加锁阶段设总时间预算（同 LockTimeout），
+    /// 锁子系统降级（如 Redis 故障）时不会因逐 Key 等待超时把批量操作拖成 N × LockTimeout。
+    /// </summary>
     public async Task<long> BatchEvictAsync<TKey, TValue>(CacheDescriptor<TKey, TValue> descriptor, IReadOnlyList<TKey> keys, CancellationToken cancellationToken = default)
         where TKey : notnull
     {
@@ -763,32 +944,69 @@ public sealed class CacheOrchestrator
 
         using var activity = StartActivity(TelemetryConstants.ActivityNames.CacheBatchEvict, descriptor.CacheName, keys.Count);
 
-        // 1. L1 移除
-        if (_l1 != null)
+        // 1. 去重并构建 cacheKey/fullKey（每 Key 只构建一次，供 L1 移除、L2 删除与失效广播复用）
+        var unique = new Dictionary<string, (TKey Key, string CacheKey)>(keys.Count, StringComparer.Ordinal);
+        foreach (var key in keys)
         {
-            foreach (var key in keys)
+            var cacheKey = descriptor.KeyBuilder.Build(key);
+            unique.TryAdd(descriptor.BuildFullKey(cacheKey), (key, cacheKey));
+        }
+
+        var fullKeys = new string[unique.Count];
+        unique.Keys.CopyTo(fullKeys, 0);
+        Array.Sort(fullKeys, StringComparer.Ordinal);
+
+        // 2. 按确定顺序获取各 Key 的锁（与单 Key 路径同一把锁）
+        var lockHandles = new List<ICacheLockHandle>(fullKeys.Length);
+        if (descriptor.Lock != null)
+        {
+            var lockStart = Stopwatch.GetTimestamp();
+            foreach (var fullKey in fullKeys)
             {
-                _l1.Remove(descriptor.BuildFullKey(key));
+                if (lockHandles.Count > 0 && Stopwatch.GetElapsedTime(lockStart) > descriptor.Options.Lock.LockTimeout)
+                {
+                    break;
+                }
+
+                var handle = await descriptor.Lock.AcquireAsync(fullKey, cancellationToken).ConfigureAwait(false);
+                if (handle != null)
+                {
+                    lockHandles.Add(handle);
+                }
+            }
+        }
+
+        try
+        {
+            // 3. 移除 L1
+            var cacheKeys = new string[fullKeys.Length];
+            for (var i = 0; i < fullKeys.Length; i++)
+            {
+                var fullKey = fullKeys[i];
+                var (key, cacheKey) = unique[fullKey];
+                cacheKeys[i] = cacheKey;
+                _l1?.Remove(fullKey);
                 descriptor.UntrackKey(key);
             }
-        }
 
-        // 2. L2 批量移除
-        long removed = 0;
-        if (_l2 != null)
-        {
-            var fullKeys = keys.Select(k => descriptor.BuildFullKey(k)).ToList();
-            removed = await _l2.RemoveManyAsync(fullKeys, cancellationToken).ConfigureAwait(false);
-
-            // 3. 失效广播
-            foreach (var key in keys)
+            // 4. L2 批量移除 + 失效广播（单条批量消息）
+            long removed = 0;
+            if (_l2 != null)
             {
-                await PublishInvalidationAsync(descriptor, descriptor.KeyBuilder.Build(key), cancellationToken).ConfigureAwait(false);
+                removed = await _l2.RemoveManyAsync(fullKeys, cancellationToken).ConfigureAwait(false);
+                await PublishInvalidationBatchAsync(descriptor, cacheKeys, cancellationToken).ConfigureAwait(false);
+            }
+
+            _telemetry.RecordBatchOperation(descriptor.CacheName, "batch_evict", keys.Count, Stopwatch.GetElapsedTime(start), (int)removed);
+            return _l2 != null ? removed : fullKeys.Length;
+        }
+        finally
+        {
+            for (var i = lockHandles.Count - 1; i >= 0; i--)
+            {
+                await lockHandles[i].DisposeAsync().ConfigureAwait(false);
             }
         }
-
-        _telemetry.RecordBatchOperation(descriptor.CacheName, "batch_evict", keys.Count, Stopwatch.GetElapsedTime(start), (int)removed);
-        return _l2 != null ? removed : keys.Count;
     }
 
     #endregion
@@ -804,7 +1022,31 @@ public sealed class CacheOrchestrator
         }
 
         await _invalidationBus.PublishAsync(
-            new InvalidationMessage(descriptor.CacheName, cacheKey, NextVersion()),
+            new InvalidationMessage(descriptor.CacheName, cacheKey, NextVersion()) { SourceId = _nodeId },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>批量失效广播：合并为单条消息（单 Key 时退化为普通消息，保持兼容）。</summary>
+    private async Task PublishInvalidationBatchAsync<TKey, TValue>(CacheDescriptor<TKey, TValue> descriptor, IReadOnlyList<string> cacheKeys, CancellationToken cancellationToken)
+        where TKey : notnull
+    {
+        if (!descriptor.Options.PublishInvalidation || _invalidationBus == null || cacheKeys.Count == 0)
+        {
+            return;
+        }
+
+        if (cacheKeys.Count == 1)
+        {
+            await PublishInvalidationAsync(descriptor, cacheKeys[0], cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await _invalidationBus.PublishAsync(
+            new InvalidationMessage(descriptor.CacheName, string.Empty, NextVersion())
+            {
+                SourceId = _nodeId,
+                Keys = cacheKeys as string[] ?? cacheKeys.ToArray()
+            },
             cancellationToken).ConfigureAwait(false);
     }
 

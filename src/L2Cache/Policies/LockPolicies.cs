@@ -103,7 +103,8 @@ public sealed class DistributedLockPolicy : ILockPolicy
 
 /// <summary>
 /// 组合锁策略：先获取内存锁（拦截本机并发），再获取分布式锁（拦截跨节点并发）。
-/// 任一环节失败即整体降级。
+/// 分布式锁降级（如 Redis 不可用）时保留已获取的内存锁——本机仍串行回源，
+/// 不会因为 Redis 故障把本机并发全部击穿到数据源。
 /// </summary>
 public sealed class ChainedLockPolicy : ILockPolicy
 {
@@ -121,7 +122,7 @@ public sealed class ChainedLockPolicy : ILockPolicy
         var firstHandle = await _first.AcquireAsync(resourceKey, cancellationToken).ConfigureAwait(false);
         if (firstHandle is not { Acquired: true })
         {
-            // 第一级降级或不可用，不再争抢第二级
+            // 第一级（内存锁）降级或不可用，不再争抢第二级
             return firstHandle;
         }
 
@@ -130,9 +131,13 @@ public sealed class ChainedLockPolicy : ILockPolicy
             var secondHandle = await _second.AcquireAsync(resourceKey, cancellationToken).ConfigureAwait(false);
             if (secondHandle is not { Acquired: true })
             {
-                // 第二级降级：整体降级（释放第一级）
-                await firstHandle.DisposeAsync().ConfigureAwait(false);
-                return secondHandle;
+                // 第二级（分布式锁）降级：保留第一级内存锁，仅失去跨节点互斥与 L2 双查
+                if (secondHandle != null)
+                {
+                    await secondHandle.DisposeAsync().ConfigureAwait(false);
+                }
+
+                return firstHandle;
             }
 
             return new Handle(firstHandle, secondHandle);

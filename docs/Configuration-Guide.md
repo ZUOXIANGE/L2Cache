@@ -15,6 +15,7 @@ builder.Services.AddL2Cache(options => { /* 全局配置 */ })
 | `UseRedis` | `bool` | `false` | 是否启用 L2 Redis 缓存 |
 | `Redis.ConnectionString` | `string` | `"localhost:6379"` | Redis 连接字符串（StackExchange.Redis 格式，支持 `"host:port,password=...,ssl=true"` 等） |
 | `Redis.Database` | `int` | `0` | Redis 数据库索引 |
+| `Redis.AbortOnConnectFail` | `bool` | `false` | 初始连接失败时是否抛异常；默认 `false` 容忍 Redis 启动时不可用，由后台自动重连 |
 | `InvalidationChannelPrefix` | `string` | `"l2cache:sync"` | 失效频道前缀，完整频道名为 `{Prefix}:{CacheName}` |
 | `BackgroundRefresh` | `BackgroundRefreshOptions` | 见下 | 后台刷新全局默认值（可被区域覆盖） |
 | `Telemetry` | `TelemetryOptions` | 见下 | 遥测配置 |

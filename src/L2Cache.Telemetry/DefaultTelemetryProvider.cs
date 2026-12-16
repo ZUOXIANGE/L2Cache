@@ -164,7 +164,7 @@ public class DefaultTelemetryProvider : ITelemetryProvider
                             continue;
                         }
 
-                        activity.SetTag(tag.Key, tag.Value?.ToString());
+                        activity.SetTag(tag.Key, tag.Value);
                     }
                 }
             }

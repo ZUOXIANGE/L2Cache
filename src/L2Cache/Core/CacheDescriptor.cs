@@ -1,6 +1,8 @@
+using L2Cache.Abstractions;
 using L2Cache.Abstractions.Policies;
 using L2Cache.Abstractions.Serialization;
 using L2Cache.Configuration;
+using L2Cache.Internal;
 using L2Cache.Policies;
 using L2Cache.Serializers.Json;
 using Microsoft.Extensions.DependencyInjection;
@@ -40,7 +42,7 @@ public sealed class CacheDescriptor<TKey, TValue> where TKey : notnull
     internal Internal.CacheKeyTracker<TKey, TValue>? Tracker { get; init; }
 
     /// <summary>刷新间隔策略（仅当区域启用后台刷新时非 null）。</summary>
-    internal Abstractions.ICacheRefreshPolicy<TKey, TValue>? RefreshPolicy { get; init; }
+    internal Abstractions.ICacheRefreshPolicy<TKey, TValue>? RefreshPolicy { get; set; }
 
     internal BackgroundRefreshOptions BackgroundRefresh => Options.BackgroundRefresh;
 
@@ -89,15 +91,52 @@ public sealed class CacheDescriptor<TKey, TValue> where TKey : notnull
             lockPolicy = new DistributedLockPolicy(l2, regionOptions.Lock.LockTimeout, regionOptions.Lock.DistributedLockExpiry);
         }
 
-        return new CacheDescriptor<TKey, TValue>
+        var cacheName = regionOptions.CacheName;
+
+        // 策略解析顺序：区域级 Keyed 注册（同类型多区域可各自配置序列化器/过期/空值/Key 策略）
+        // → 全局非 Keyed 注册 → 内置默认实现
+        var keyBuilder = serviceProvider.GetKeyedService<IKeyBuilder<TKey>>(cacheName)
+            ?? serviceProvider.GetService<IKeyBuilder<TKey>>()
+            ?? new DefaultKeyBuilder<TKey>();
+        var expiry = serviceProvider.GetKeyedService<IExpiryPolicy>(cacheName)
+            ?? serviceProvider.GetService<IExpiryPolicy>()
+            ?? new DefaultExpiryPolicy(regionOptions);
+        var nullValue = serviceProvider.GetKeyedService<INullValuePolicy>(cacheName)
+            ?? serviceProvider.GetService<INullValuePolicy>()
+            ?? new SentinelNullValuePolicy(regionOptions.NullValue);
+        var serializer = serviceProvider.GetKeyedService<ICacheSerializer>(cacheName)
+            ?? serviceProvider.GetService<ICacheSerializer>()
+            ?? new JsonCacheSerializer();
+
+        // 后台刷新：仅当区域启用时解析跟踪器与自定义刷新策略（WithBackgroundRefresh 按区域名注册跟踪器）
+        CacheKeyTracker<TKey, TValue>? tracker = null;
+        ICacheRefreshPolicy<TKey, TValue>? refreshPolicy = null;
+        if (regionOptions.BackgroundRefresh.Enabled)
         {
-            CacheName = regionOptions.CacheName,
+            tracker = serviceProvider.GetKeyedService<CacheKeyTracker<TKey, TValue>>(cacheName)
+                ?? serviceProvider.GetService<CacheKeyTracker<TKey, TValue>>();
+            refreshPolicy = serviceProvider.GetKeyedService<ICacheRefreshPolicy<TKey, TValue>>(cacheName)
+                ?? serviceProvider.GetService<ICacheRefreshPolicy<TKey, TValue>>();
+        }
+
+        var descriptor = new CacheDescriptor<TKey, TValue>
+        {
+            CacheName = cacheName,
             Options = regionOptions,
-            KeyBuilder = serviceProvider.GetService<IKeyBuilder<TKey>>() ?? new DefaultKeyBuilder<TKey>(),
-            Expiry = serviceProvider.GetService<IExpiryPolicy>() ?? new DefaultExpiryPolicy(regionOptions),
-            NullValue = serviceProvider.GetService<INullValuePolicy>() ?? new SentinelNullValuePolicy(regionOptions.NullValue),
-            Serializer = serviceProvider.GetService<ICacheSerializer>() ?? new JsonCacheSerializer(),
-            Lock = lockPolicy
+            KeyBuilder = keyBuilder,
+            Expiry = expiry,
+            NullValue = nullValue,
+            Serializer = serializer,
+            Lock = lockPolicy,
+            Tracker = tracker
         };
+
+        // 未注册自定义刷新策略时使用默认策略（默认策略依赖描述符本身，故在构造后赋值，避免 DI 循环依赖）
+        if (regionOptions.BackgroundRefresh.Enabled)
+        {
+            descriptor.RefreshPolicy = refreshPolicy ?? new DefaultCacheRefreshPolicy<TKey, TValue>(descriptor);
+        }
+
+        return descriptor;
     }
 }

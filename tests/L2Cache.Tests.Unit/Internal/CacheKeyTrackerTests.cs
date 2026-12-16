@@ -65,4 +65,18 @@ public class CacheKeyTrackerTests
 
         await Assert.That(tracker.GetDueKeys()).IsEmpty();
     }
+
+    [Test]
+    public async Task Track_SameInterval_ShouldNotResetSchedule()
+    {
+        var tracker = new CacheKeyTracker<int, string> { IsEnabled = true };
+
+        tracker.Track(1, TimeSpan.FromMilliseconds(200));
+        await Task.Delay(100);
+        // 同间隔重复 Track（如 L2 命中回填）：不应重置原定刷新时间
+        tracker.Track(1, TimeSpan.FromMilliseconds(200));
+        await Task.Delay(150);
+
+        await Assert.That(tracker.GetDueKeys().ToList()).IsEquivalentTo([1]);
+    }
 }

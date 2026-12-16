@@ -17,7 +17,7 @@ L2Cache is a modern multi-level cache library designed for .NET applications. It
 - **🚀 Multi-Level Cache Architecture**
   - **L1 (Memory)**: Based on `IMemoryCache` for nanosecond-level access, with a TTL ceiling as the final consistency fallback when Pub/Sub messages are lost.
   - **L2 (Redis)**: Based on `StackExchange.Redis` for distributed sharing. All operations tolerate connection failures (degrading to miss / pure-memory mode on failure).
-  - **Pub/Sub Invalidation Sync**: L2 changes are broadcast in real time (with version-number deduplication), and each node clears the corresponding L1 entries.
+  - **Pub/Sub Invalidation Sync**: L2 changes are broadcast in real time (tagged with a source node id; each node ignores its own messages), and each node clears the corresponding L1 entries; batch operations are merged into a single message.
 
 - **🧩 Region-Based Configuration + Pluggable Policies**
   - Each cache region (`AddCache<TKey, TValue>(name, ...)`) independently owns TTL, locking, null-value caching, invalidation broadcast, and more.

@@ -74,9 +74,11 @@ internal sealed class CacheRefreshBackgroundService<TKey, TValue> : BackgroundSe
             return;
         }
 
-        // 每轮创建独立 Scope：回源加载器（如 DbContext 仓储）可能是 Scoped 服务
+        // 每轮创建独立 Scope：回源加载器（如 DbContext 仓储）可能是 Scoped 服务；
+        // 按区域名解析本区域的 Keyed 客户端（同类型多区域并存时互不串用）
         using var scope = _serviceProvider.CreateScope();
-        var client = scope.ServiceProvider.GetService<CacheClient<TKey, TValue>>();
+        var client = scope.ServiceProvider.GetKeyedService<CacheClient<TKey, TValue>>(_descriptor.CacheName)
+            ?? scope.ServiceProvider.GetService<CacheClient<TKey, TValue>>();
         if (client is not ICacheRefreshable<TKey> refreshable)
         {
             return;
