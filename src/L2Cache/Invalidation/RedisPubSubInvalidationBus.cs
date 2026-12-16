@@ -84,7 +84,8 @@ internal sealed class RedisPubSubInvalidationBus : ICacheInvalidationBus
 
             // 反射反序列化实测优于 source-gen（struct 无装箱，更快且分配更少），故保留 options 方式
             var message = JsonSerializer.Deserialize<InvalidationMessage>(bytes, SerializerOptions);
-            if (string.IsNullOrEmpty(message.CacheName) || string.IsNullOrEmpty(message.Key))
+            if (string.IsNullOrEmpty(message.CacheName) ||
+                (string.IsNullOrEmpty(message.Key) && message.Keys is not { Length: > 0 }))
             {
                 return;
             }

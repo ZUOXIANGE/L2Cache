@@ -98,31 +98,41 @@ internal sealed class CacheClient<TKey, TValue> : ICacheClient<TKey, TValue>, IC
 
         var loader = Loader;
 
-        // 2. 优先采用 L2 最新值（多节点场景下比自己回源更新）
-        var value = await _orchestrator.GetL2ValueAsync(_descriptor, key, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            // 2. 优先采用 L2 最新值（多节点场景下比自己回源更新）
+            var value = await _orchestrator.GetL2ValueAsync(_descriptor, key, cancellationToken).ConfigureAwait(false);
 
-        // 3. L2 无值（未启用 Redis / 已过期 / 为空值哨兵）时回源
-        if (value == null)
-        {
-            value = await loader.LoadAsync(key, cancellationToken).ConfigureAwait(false);
-        }
+            // 3. L2 无值（未启用 Redis / 已过期 / 为空值哨兵）时回源
+            if (value == null)
+            {
+                value = await loader.LoadAsync(key, cancellationToken).ConfigureAwait(false);
+            }
 
-        // 4. 写回缓存或淘汰
-        if (value != null)
-        {
-            await _orchestrator.PutAsync(_descriptor, key, value, null, cancellationToken).ConfigureAwait(false);
-            _tracker.UpdateNextRefresh(key);
+            // 4. 写回缓存或淘汰（写回不广播失效：各节点各自刷新 L1，广播会清掉刚刷新的 L1）
+            if (value != null)
+            {
+                await _orchestrator.RefreshWriteAsync(_descriptor, key, value, null, cancellationToken).ConfigureAwait(false);
+                _tracker.UpdateNextRefresh(key);
+            }
+            else if (_descriptor.NullValue.Enabled)
+            {
+                await _orchestrator.RefreshWriteAsync(_descriptor, key, default!, null, cancellationToken).ConfigureAwait(false);
+                _tracker.UpdateNextRefresh(key);
+            }
+            else
+            {
+                // 数据源已物理删除：淘汰并停止跟踪
+                await _orchestrator.EvictAsync(_descriptor, key, cancellationToken).ConfigureAwait(false);
+                _tracker.Untrack(key);
+            }
         }
-        else if (_descriptor.NullValue.Enabled)
+        catch
         {
-            await _orchestrator.PutAsync(_descriptor, key, default!, null, cancellationToken).ConfigureAwait(false);
+            // 刷新失败也推进下次刷新时间：否则后台服务会在下一个轮询周期（100ms）立即重试，
+            // 对故障数据源形成高频打点。下一次重试延后到下一个刷新间隔。
             _tracker.UpdateNextRefresh(key);
-        }
-        else
-        {
-            // 数据源已物理删除：淘汰并停止跟踪
-            await _orchestrator.EvictAsync(_descriptor, key, cancellationToken).ConfigureAwait(false);
-            _tracker.Untrack(key);
+            throw;
         }
     }
 

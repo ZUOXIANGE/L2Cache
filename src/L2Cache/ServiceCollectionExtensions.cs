@@ -12,6 +12,8 @@ using L2Cache.Stores;
 using L2Cache.Telemetry;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using StackExchange.Redis;
 
 // ReSharper disable once CheckNamespace
@@ -74,9 +76,10 @@ public static class ServiceCollectionExtensions
         var options = new L2CacheOptions();
         configure(options);
 
-        services.Configure(configure);
-        services.AddSingleton(Microsoft.Extensions.Options.Options.Create(options));
+        // 配置只构建一次：同一实例同时注册为 L2CacheOptions 与 IOptions<L2CacheOptions>，
+        // 避免 Configure 回调在解析 IOptions/IOptionsMonitor 时再次执行、产生与单例不一致的配置。
         services.AddSingleton(options);
+        services.AddSingleton<IOptions<L2CacheOptions>>(Options.Create(options));
 
         if (options.UseLocalCache)
         {
@@ -89,6 +92,7 @@ public static class ServiceCollectionExtensions
             services.AddSingleton<IConnectionMultiplexer>(sp =>
             {
                 var config = ConfigurationOptions.Parse(options.Redis.ConnectionString);
+                config.AbortOnConnectFail = options.Redis.AbortOnConnectFail;
                 return ConnectionMultiplexer.Connect(config);
             });
             services.TryAddSingleton<IL2CacheStore, RedisCacheStore>();
@@ -100,6 +104,7 @@ public static class ServiceCollectionExtensions
         services.TryAddSingleton<ITelemetryProvider, NoOpTelemetryProvider>();
 
         services.AddSingleton<CacheOrchestrator>();
+        services.TryAddSingleton<CacheNodeIdentity>();
 
         // 失效订阅（进程单例）：同时启用 L1 与 Redis 时才有跨节点 L1 同步需求
         if (options.UseLocalCache && options.UseRedis)
@@ -123,16 +128,33 @@ internal sealed class L2CacheBuilder(IServiceCollection services, L2CacheOptions
         var regionOptions = new CacheRegionOptions { CacheName = cacheName };
         configure?.Invoke(regionOptions);
 
-        // 区域描述符（单例）：注册期冻结区域配置与默认策略
-        services.AddSingleton(sp => CacheDescriptor<TKey, TValue>.Create(sp, options, regionOptions));
+        // 区域描述符（单例）：注册期冻结区域配置与默认策略。
+        // 按区域名注册 Keyed 单例，支持同 (TKey,TValue) 的多个区域各自持有描述符与锁；
+        // 非 Keyed 注册指向最近一次 AddCache 的区域（兼容单区域同类型用法）。
+        services.AddKeyedSingleton<CacheDescriptor<TKey, TValue>>(cacheName, (sp, _) => CacheDescriptor<TKey, TValue>.Create(sp, options, regionOptions));
+        services.AddSingleton(sp => sp.GetRequiredKeyedService<CacheDescriptor<TKey, TValue>>(cacheName));
 
-        // 缓存客户端（Scoped）：Loader 可能是 Scoped 服务（如 DbContext 仓储）
-        services.AddScoped<CacheClient<TKey, TValue>>();
-        services.AddScoped<ICacheClient<TKey, TValue>>(sp => sp.GetRequiredService<CacheClient<TKey, TValue>>());
-        services.AddScoped<ICacheRefreshable<TKey>>(sp => sp.GetRequiredService<CacheClient<TKey, TValue>>());
+        // 缓存客户端（Scoped）：Loader 可能是 Scoped 服务（如 DbContext 仓储）。
+        // Keyed 注册支持同类型多区域并存；非 Keyed 注册保持向后兼容。
+        services.AddKeyedScoped<CacheClient<TKey, TValue>>(cacheName, (sp, _) => CreateClient<TKey, TValue>(sp, cacheName));
+        services.AddScoped(sp => sp.GetRequiredKeyedService<CacheClient<TKey, TValue>>(cacheName));
+
+        services.AddKeyedScoped<ICacheClient<TKey, TValue>>(cacheName, (sp, _) => sp.GetRequiredKeyedService<CacheClient<TKey, TValue>>(cacheName));
+        services.AddScoped<ICacheClient<TKey, TValue>>(sp => sp.GetRequiredKeyedService<CacheClient<TKey, TValue>>(cacheName));
+
+        services.AddKeyedScoped<ICacheRefreshable<TKey>>(cacheName, (sp, _) => sp.GetRequiredKeyedService<CacheClient<TKey, TValue>>(cacheName));
+        services.AddScoped<ICacheRefreshable<TKey>>(sp => sp.GetRequiredKeyedService<CacheClient<TKey, TValue>>(cacheName));
 
         return new L2CacheRegionBuilder<TKey, TValue>(services, regionOptions);
     }
+
+    /// <summary>构建区域客户端：描述符按区域名解析，Loader 与跟踪器优先取区域级 Keyed 注册。</summary>
+    private static CacheClient<TKey, TValue> CreateClient<TKey, TValue>(IServiceProvider sp, string cacheName) where TKey : notnull
+        => new(
+            sp.GetRequiredKeyedService<CacheDescriptor<TKey, TValue>>(cacheName),
+            sp.GetRequiredService<CacheOrchestrator>(),
+            sp.GetKeyedService<ILoader<TKey, TValue>>(cacheName) ?? sp.GetService<ILoader<TKey, TValue>>(),
+            sp.GetKeyedService<CacheKeyTracker<TKey, TValue>>(cacheName) ?? sp.GetService<CacheKeyTracker<TKey, TValue>>());
 }
 
 /// <summary>缓存区域构建器实现。</summary>
@@ -142,12 +164,15 @@ internal sealed class L2CacheRegionBuilder<TKey, TValue>(IServiceCollection serv
 
     public IL2CacheRegionBuilder<TKey, TValue> WithLoader<TLoader>() where TLoader : class, ILoader<TKey, TValue>
     {
+        // Keyed 注册：同 (TKey,TValue) 的不同区域可各自拥有 Loader；非 Keyed 保留兼容直接解析 ILoader 的代码
+        services.AddKeyedScoped<ILoader<TKey, TValue>, TLoader>(regionOptions.CacheName);
         services.AddScoped<ILoader<TKey, TValue>, TLoader>();
         return this;
     }
 
     public IL2CacheRegionBuilder<TKey, TValue> WithLoader(Func<IServiceProvider, ILoader<TKey, TValue>> loaderFactory)
     {
+        services.AddKeyedScoped<ILoader<TKey, TValue>>(regionOptions.CacheName, (sp, _) => loaderFactory(sp));
         services.AddScoped(loaderFactory);
         return this;
     }
@@ -158,10 +183,23 @@ internal sealed class L2CacheRegionBuilder<TKey, TValue>(IServiceCollection serv
         background.Enabled = true;
         configure?.Invoke(background);
 
-        // Key 跟踪器与刷新策略均为单例，可被 CacheDescriptor 解析
-        services.TryAddSingleton<CacheKeyTracker<TKey, TValue>>();
-        services.TryAddSingleton<ICacheRefreshPolicy<TKey, TValue>, DefaultCacheRefreshPolicy<TKey, TValue>>();
-        services.AddHostedService<CacheRefreshBackgroundService<TKey, TValue>>();
+        // 跟踪器按区域名注册为 Keyed 单例（同类型多区域各自独立跟踪），并保留非 Keyed 兼容注册（指向最后注册的区域）。
+        // 刷新策略默认由 CacheDescriptor 内部创建（依赖描述符本身），自定义策略可通过 Keyed/非 Keyed 注册 ICacheRefreshPolicy 覆盖。
+        services.AddKeyedSingleton<CacheKeyTracker<TKey, TValue>>(regionOptions.CacheName,
+            (_, _) => new CacheKeyTracker<TKey, TValue> { IsEnabled = true });
+        services.TryAddSingleton<CacheKeyTracker<TKey, TValue>>(sp => sp.GetRequiredKeyedService<CacheKeyTracker<TKey, TValue>>(regionOptions.CacheName));
+
+        // 每个区域一个刷新后台服务，绑定该区域自己的跟踪器/描述符/刷新策略
+        services.AddHostedService<CacheRefreshBackgroundService<TKey, TValue>>(sp =>
+        {
+            var descriptor = sp.GetRequiredKeyedService<CacheDescriptor<TKey, TValue>>(regionOptions.CacheName);
+            return new CacheRefreshBackgroundService<TKey, TValue>(
+                sp,
+                sp.GetRequiredKeyedService<CacheKeyTracker<TKey, TValue>>(regionOptions.CacheName),
+                descriptor,
+                descriptor.RefreshPolicy ?? new DefaultCacheRefreshPolicy<TKey, TValue>(descriptor),
+                sp.GetRequiredService<ILogger<CacheRefreshBackgroundService<TKey, TValue>>>());
+        });
 
         return this;
     }

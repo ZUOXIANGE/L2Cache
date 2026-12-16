@@ -34,7 +34,7 @@ public class SerializationBenchmarks
             CacheOptions.TypeInfoResolver = new DefaultJsonTypeInfoResolver();
         }
 
-        return (JsonTypeInfo<T>)CacheOptions.GetTypeInfo(typeof(T));
+        return CacheOptions.GetTypeInfo<T>();
     }
 
     private readonly InvalidationMessage _message = new("bench_cache_region", "user:42:profile", 123456789);

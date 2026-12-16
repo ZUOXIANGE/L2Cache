@@ -141,6 +141,21 @@ public class CacheClientTests
     }
 
     [Test]
+    public async Task PutIfAbsentAsync_WithoutL2_ShouldRespectExistingEntry()
+    {
+        var (provider, _) = BuildClient();
+        using var scope = provider.CreateScope();
+        var client = scope.ServiceProvider.GetRequiredService<ICacheClient<int, string>>();
+
+        var first = await client.PutIfAbsentAsync(1, "first");
+        var second = await client.PutIfAbsentAsync(1, "second");
+
+        await Assert.That(first).IsTrue();
+        await Assert.That(second).IsFalse();
+        await Assert.That(await client.GetAsync(1)).IsEqualTo("first");
+    }
+
+    [Test]
     public async Task BatchGetOrLoadAsync_ShouldLoadOnlyMissingKeys()
     {
         var (provider, counter) = BuildClient();

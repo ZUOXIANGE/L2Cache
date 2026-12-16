@@ -7,7 +7,13 @@ namespace L2Cache.Abstractions.Stores;
 /// 空值哨兵的识别由编排层通过 <see cref="Abstractions.Policies.INullValuePolicy"/> 完成。
 /// </para>
 /// </summary>
-public readonly record struct StoreEntry(bool Found, ReadOnlyMemory<byte> Payload)
+/// <param name="Found">是否命中。</param>
+/// <param name="Payload">原始字节载荷。</param>
+/// <param name="RemainingTtl">
+/// L2 条目的剩余存活时间（实现可提供）；null 表示未知或无过期时间。
+/// 编排层据此收紧 L1 回填 TTL，避免 L1 条目比 L2 活得更久。
+/// </param>
+public readonly record struct StoreEntry(bool Found, ReadOnlyMemory<byte> Payload, TimeSpan? RemainingTtl = null)
 {
     /// <summary>未命中的空结果。</summary>
     public static readonly StoreEntry NotFound = new(false, default);

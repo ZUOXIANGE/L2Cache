@@ -35,6 +35,14 @@ internal sealed class MemoryCacheStore : IL1CacheStore
 
     public void SetValue(string key, object? value, TimeSpan? ttl)
     {
+        // 剩余 TTL 已耗尽（如 L2 条目即将过期）或配置为非正值时不写入：
+        // 既避免 MemoryCache 对非正 TTL 抛异常，也顺手清掉可能存在的旧 L1 条目
+        if (ttl is { } t && t <= TimeSpan.Zero)
+        {
+            _cache.Remove(key);
+            return;
+        }
+
         // 直接使用 TimeSpan 重载，避免每次写入分配 MemoryCacheEntryOptions
         _cache.Set(key, value ?? NullMarker, ttl ?? _defaultTtl);
     }

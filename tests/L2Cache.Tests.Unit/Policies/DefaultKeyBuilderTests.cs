@@ -1,3 +1,4 @@
+using System.Globalization;
 using L2Cache.Abstractions.Policies;
 
 namespace L2Cache.Tests.Unit.Policies;
@@ -35,6 +36,25 @@ public class DefaultKeyBuilderTests
         var builder = new DefaultKeyBuilder<TestKey>();
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => Task.FromResult(builder.Build(new TestKey("a", 1))));
+    }
+
+    [Test]
+    public async Task Build_WithFormattableKey_ShouldUseInvariantCulture()
+    {
+        var original = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = new CultureInfo("de-DE");
+            var decimalBuilder = new DefaultKeyBuilder<decimal>();
+            var doubleBuilder = new DefaultKeyBuilder<double>();
+
+            await Assert.That(decimalBuilder.Build(1.5m)).IsEqualTo("1.5");
+            await Assert.That(doubleBuilder.Build(1.5d)).IsEqualTo("1.5");
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = original;
+        }
     }
 
     private enum TestEnum

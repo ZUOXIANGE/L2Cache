@@ -47,6 +47,12 @@ public class L2CacheOptions
 
         /// <summary>数据库索引。</summary>
         public int Database { get; set; }
+
+        /// <summary>
+        /// 初始连接失败时是否直接抛出异常。默认 false（与缓存"容忍连接故障、降级为纯内存"的定位一致）：
+        /// 启动时 Redis 不可用不会让应用启动失败，连接由 StackExchange.Redis 在后台自动重连。
+        /// </summary>
+        public bool AbortOnConnectFail { get; set; }
     }
 }
 

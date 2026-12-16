@@ -31,10 +31,20 @@ internal sealed class RedisCacheStore : IL2CacheStore
     {
         try
         {
-            var value = await Db.StringGetAsync(key).ConfigureAwait(false);
-            return value.HasValue
-                ? new StoreEntry(true, (byte[])value!)
-                : StoreEntry.NotFound;
+            // GET + PTTL 同一 Pipeline（一次网络往返）：命中时带回剩余 TTL，供 L1 回填收紧过期时间
+            var batch = Db.CreateBatch();
+            var valueTask = batch.StringGetAsync(key);
+            var ttlTask = batch.KeyTimeToLiveAsync(key);
+            batch.Execute();
+
+            var value = await valueTask.ConfigureAwait(false);
+            if (!value.HasValue)
+            {
+                return StoreEntry.NotFound;
+            }
+
+            var ttl = await ttlTask.ConfigureAwait(false);
+            return new StoreEntry(true, (byte[])value!, ttl);
         }
         catch (Exception ex)
         {

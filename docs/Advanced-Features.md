@@ -64,7 +64,7 @@
 - 只有"活跃"Key 会被刷新（冷 Key 随其自然过期），避免后台资源浪费。
 - 刷新间隔可由自定义 `ICacheRefreshPolicy<TKey, TValue>`（实现 `GetRefreshInterval(key)`）按 Key 覆盖全局/区域默认值。
 
-## 4. 跨节点失效同步（Pub/Sub + 版本号）
+## 4. 跨节点失效同步（Pub/Sub + 来源节点标识）
 
 多节点部署时，各节点拥有独立的 L1，某节点写入 L2 后其他节点的 L1 需要同步失效。
 
@@ -74,14 +74,18 @@
 节点 A: PutAsync(k)
   ├─ L2 SET k
   ├─ L1 SET k (TTL ≤ MaxL1Ttl)
-  └─ PUBLISH l2cache:sync:{CacheName} { cacheName, key, version }   ← source-gen 序列化
+  └─ PUBLISH l2cache:sync:{CacheName} { cacheName, key, version, sourceId }   ← source-gen 序列化
 节点 B (订阅中):
-  ├─ 校验消息版本（丢弃乱序/重复消息）
+  ├─ sourceId == 自身节点标识？→ 忽略（本节点写入的 L1 已是最新值）
   ├─ 清除本地 L1 的 k
   └─ 后续读取走 L2 并回填最新值
 ```
 
-- **版本号去重**：Pub/Sub 是 at-most-once 语义且消息可能乱序，消费端按版本号丢弃过期消息，防止旧值回填。
+- **自身消息过滤**：消息携带发布节点的 `sourceId`（每个 DI 容器一个节点标识），订阅端忽略自身发布的消息，避免写入 L1 后又被自己的失效清掉。
+- **不做跨节点版本比较**：移除 L1 是幂等操作；`version` 为发布方节点内序号（仅用于诊断），各节点独立计数、不可比较，比较反而会误丢其他节点发来的合法失效消息。
+- **批量合并**：`BatchPutAsync` / `BatchEvictAsync` 将整批 Key 合并为单条 `keys` 数组消息，避免逐 Key 发布 N 条消息。
+- **后台刷新不广播**：后台刷新写回 L2 + L1 但不发布失效消息（各节点各自刷新自己的 L1），避免节点间互相清掉刚刷新的 L1。
+- **订阅失败重试**：启动时 Redis 不可用导致订阅失败时按指数退避持续重试（1s → 30s），不会永久放弃。
 - **MaxL1Ttl 兜底**：若消息丢失（Pub/Sub 无持久化），各节点 L1 最迟在 `MaxL1Ttl`（默认 5 分钟）后自然过期，保证最终一致。
 - **频道命名**：`{InvalidationChannelPrefix}:{CacheName}`（默认前缀 `l2cache:sync`），按区域隔离，消费端用 `{Prefix}:*` 模式订阅。
 - **单机优化**：`region.PublishInvalidation = false` 可关闭广播，省去每写的发布开销。
@@ -104,7 +108,13 @@ public class TenantKeyBuilder : IKeyBuilder<int>
 ```csharp
 // 注册替换（核心包解析策略时优先从 DI 获取，未注册才回退默认实现；注册后全局生效）
 services.Replace(ServiceDescriptor.Singleton(typeof(IKeyBuilder<int>), typeof(TenantKeyBuilder)));
+
+// 区域级注册（Keyed，服务键为区域名）：只对指定区域生效，同类型多区域可各自配置不同策略
+services.AddKeyedSingleton<IKeyBuilder<int>>("products", new ProductKeyBuilder());
 ```
+
+> 同 `(TKey, TValue)` 注册多个区域时，`ICacheClient<TKey, TValue>` / `ILoader<TKey, TValue>` 的非 Keyed 注册指向最后注册的区域；
+> 多区域并存请使用 Keyed 解析：`scope.ServiceProvider.GetRequiredKeyedService<ICacheClient<int, ProductDto>>("products")`。
 
 其他可替换项见 [API 参考 · 可插拔策略接口](API-Reference.md#可插拔策略接口)。
 

@@ -34,9 +34,9 @@ public interface ICacheClient<TKey, TValue> where TKey : notnull
 | `GetOrLoadAsync` | Cache-Aside 主入口：未命中时经 `ILoader` 回源并回填 L1/L2；回源为 `null` 且启用空值缓存时写入空值哨兵 |
 | `ExistsAsync` | L1 或 L2 任一存在即 `true` |
 | `PutAsync` | 覆盖写：L2 SET + L1 回填 + 失效广播 |
-| `PutIfAbsentAsync` | NX 语义，仅当 L2 不存在时写入，返回是否成功 |
-| `EvictAsync` | 移除 L1 + L2 并广播失效；返回 L2 是否确有删除 |
-| `ReloadAsync` | 强制回源并覆盖缓存（跳过缓存读取） |
+| `PutIfAbsentAsync` | NX 语义：启用 L2 时仅当 L2 不存在时写入；仅 L1 时在区域锁保护下检查 L1 后写入；返回是否成功 |
+| `EvictAsync` | 与写路径同锁（等待在途回源完成），移除 L1 + L2 并广播失效；返回 L2 是否确有删除 |
+| `ReloadAsync` | 与写路径同锁，强制回源并覆盖缓存（跳过缓存读取）；回源为 `null` 时淘汰旧缓存 |
 | `BatchGetAsync` | L2 MGET 批量查询 + L1 回填，仅返回命中的非空值 |
 | `BatchGetOrLoadAsync` | 未命中 Key 经 `ILoader.LoadManyAsync` 批量回源；空值 Key 不重复回源 |
 | `BatchPutAsync` | Pipeline 批量写入（支持值中含 `null`，走空值哨兵） |

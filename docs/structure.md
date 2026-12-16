@@ -87,15 +87,16 @@ src/
 ```
 1. L2 SET/DEL（Pipeline 批量化）
 2. L1 SET/DEL
-3. PublishInvalidation = true 时发布失效消息（版本号 + source-gen 序列化）
+3. PublishInvalidation = true 时发布失效消息（sourceId + source-gen 序列化；批量操作合并为单条 keys 数组消息）
 ```
 
 其他节点收到消息后清除本地 L1；消息丢失时由 `MaxL1Ttl` 兜底。
 
 ## 失效同步细节
 
-- **消息结构**：`InvalidationMessage(CacheName, Key, Version)`，`Version` 为发布方节点内的单调递增版本。
-- **订阅**：`InvalidationSubscriber`（HostedService）以 `{Prefix}:*` 模式订阅，按版本号去重后清除本地 L1。
+- **消息结构**：`InvalidationMessage(CacheName, Key, Version)`；`SourceId` 为发布节点标识，`Version` 为发布方节点内单调序号（仅诊断，不跨节点比较）；批量失效时 `Key` 为空、`Keys[]` 非空。
+- **订阅**：`InvalidationSubscriber`（HostedService）以 `{Prefix}:*` 模式订阅；忽略 `SourceId` 与自身一致的消息，其余消息清除本地 L1（移除幂等，无需版本去重）。订阅失败按指数退避重试。
+- **后台刷新不广播**：刷新写回 L2 + L1 但不发布失效消息，避免节点间互相清掉刚刷新的 L1。
 - **仅跨节点需要**：同时启用 L1 与 Redis 时才注册订阅服务；`UseRedis = false` 时无需失效总线。
 
 ## 设计原则
@@ -117,6 +118,6 @@ L2Cache 遵循的三个核心原则：
 
 | 项目 | 数量 | 说明 |
 |------|------|------|
-| `tests/L2Cache.Tests.Unit` | 62 | 编排逻辑、策略、空值、Key 跟踪（Fake Store） |
-| `tests/L2Cache.Tests.Integration` | 27 | 真实 Redis（Testcontainers）：L1/L2 交互、击穿、空值、失效广播、多节点 |
+| `tests/L2Cache.Tests.Unit` | 77 | 编排逻辑、策略、空值、Key 跟踪、锁链降级、失效订阅（Fake Store） |
+| `tests/L2Cache.Tests.Integration` | 29 | 真实 Redis（Testcontainers）：L1/L2 交互、击穿、空值、失效广播、多节点、批量失效 |
 | `benchmarks/L2Cache.Benchmarks` | — | BenchmarkDotNet：基础操作与序列化分配对比 |

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using L2Cache.Abstractions.Invalidation;
 using L2Cache.Abstractions.Policies;
 using L2Cache.Abstractions.Stores;
 using L2Cache.Configuration;
@@ -166,19 +167,221 @@ public class CacheOrchestratorTests
         await again.DisposeAsync();
     }
 
+    [Test]
+    public async Task BatchEvictAsync_ShouldWaitForInFlightWriteLock()
+    {
+        var l1 = new FakeL1Store();
+        var l2 = new FakeL2Store();
+        l2.Data["users:1"] = Serializer.Serialize("a");
+        l2.Data["users:2"] = Serializer.Serialize("b");
+        l1.SetValue("users:1", "a", null);
+        l1.SetValue("users:2", "b", null);
+        var orchestrator = new CacheOrchestrator(l1, l2);
+        var descriptor = CreateDescriptor();
+
+        var holder = await descriptor.Lock!.AcquireAsync("users:2");
+        await Assert.That(holder!.Acquired).IsTrue();
+
+        var evictTask = orchestrator.BatchEvictAsync(descriptor, [2, 1]);
+        await Task.Delay(100);
+        await Assert.That(evictTask.IsCompleted).IsFalse();
+
+        await holder.DisposeAsync();
+        var removed = await evictTask;
+
+        await Assert.That(removed).IsEqualTo(2);
+        await Assert.That(l1.Exists("users:1")).IsFalse();
+        await Assert.That(l1.Exists("users:2")).IsFalse();
+        await Assert.That(l2.Data).IsEmpty();
+    }
+
+    [Test]
+    public async Task BatchEvictAsync_WithDuplicateKeys_ShouldDeduplicate()
+    {
+        var l1 = new FakeL1Store();
+        var l2 = new FakeL2Store();
+        l2.Data["users:1"] = Serializer.Serialize("a");
+        var orchestrator = new CacheOrchestrator(l1, l2);
+        var descriptor = CreateDescriptor();
+
+        var removed = await orchestrator.BatchEvictAsync(descriptor, [1, 1]);
+
+        await Assert.That(removed).IsEqualTo(1);
+        await Assert.That(l2.Data).IsEmpty();
+    }
+
+    [Test]
+    public async Task PutAsync_ShouldPublishInvalidationWithSourceId()
+    {
+        var bus = new FakeInvalidationBus();
+        var orchestrator = new CacheOrchestrator(new FakeL1Store(), new FakeL2Store(), bus);
+        var descriptor = CreateDescriptor();
+
+        await orchestrator.PutAsync(descriptor, 1, "v");
+
+        await Assert.That(bus.Messages.Count).IsEqualTo(1);
+        var message = bus.Messages.Single();
+        await Assert.That(message.SourceId).IsEqualTo(orchestrator.NodeId);
+        await Assert.That(message.Key).IsEqualTo("1");
+        await Assert.That(message.Keys).IsNull();
+    }
+
+    [Test]
+    public async Task RefreshWriteAsync_ShouldWriteWithoutPublishingInvalidation()
+    {
+        var l1 = new FakeL1Store();
+        var l2 = new FakeL2Store();
+        var bus = new FakeInvalidationBus();
+        var orchestrator = new CacheOrchestrator(l1, l2, bus);
+        var descriptor = CreateDescriptor();
+
+        await orchestrator.RefreshWriteAsync(descriptor, 1, "refreshed", null, default);
+
+        await Assert.That(l1.GetValue("users:1").Value).IsEqualTo("refreshed");
+        await Assert.That(l2.Data.ContainsKey("users:1")).IsTrue();
+        await Assert.That(bus.Messages).IsEmpty();
+    }
+
+    [Test]
+    public async Task BatchPutAsync_ShouldPublishSingleBatchInvalidation()
+    {
+        var bus = new FakeInvalidationBus();
+        var orchestrator = new CacheOrchestrator(new FakeL1Store(), new FakeL2Store(), bus);
+        var descriptor = CreateDescriptor();
+
+        await orchestrator.BatchPutAsync(descriptor, new Dictionary<int, string> { [1] = "a", [2] = "b", [3] = "c" });
+
+        await Assert.That(bus.Messages.Count).IsEqualTo(1);
+        var message = bus.Messages.Single();
+        await Assert.That(message.Key).IsEqualTo(string.Empty);
+        await Assert.That(message.SourceId).IsEqualTo(orchestrator.NodeId);
+        await Assert.That(message.Keys).IsEquivalentTo(["1", "2", "3"]);
+    }
+
+    [Test]
+    public async Task BatchEvictAsync_ShouldPublishSingleBatchInvalidation()
+    {
+        var l1 = new FakeL1Store();
+        var l2 = new FakeL2Store();
+        l2.Data["users:1"] = Serializer.Serialize("a");
+        l2.Data["users:2"] = Serializer.Serialize("b");
+        var bus = new FakeInvalidationBus();
+        var orchestrator = new CacheOrchestrator(l1, l2, bus);
+        var descriptor = CreateDescriptor();
+
+        var removed = await orchestrator.BatchEvictAsync(descriptor, [1, 2, 3]);
+
+        await Assert.That(removed).IsEqualTo(2);
+        await Assert.That(bus.Messages.Count).IsEqualTo(1);
+        var message = bus.Messages.Single();
+        await Assert.That(message.Key).IsEqualTo(string.Empty);
+        await Assert.That(message.Keys).IsEquivalentTo(["1", "2", "3"]);
+    }
+
+    [Test]
+    public async Task GetAsync_L2Hit_ShouldClampL1TtlToRemainingL2Ttl()
+    {
+        var l1 = new FakeL1Store();
+        var l2 = new FakeL2Store { RemainingTtl = TimeSpan.FromSeconds(7) };
+        l2.Data["users:1"] = Serializer.Serialize("from-l2");
+        var orchestrator = new CacheOrchestrator(l1, l2);
+        var descriptor = CreateDescriptor();
+
+        await orchestrator.GetAsync(descriptor, 1);
+
+        await Assert.That(l1.Ttls["users:1"]).IsEqualTo(TimeSpan.FromSeconds(7));
+    }
+
+    [Test]
+    public async Task EvictAsync_ShouldWaitForInFlightWriteLock()
+    {
+        var l1 = new FakeL1Store();
+        var l2 = new FakeL2Store();
+        l2.Data["users:1"] = Serializer.Serialize("x");
+        l1.SetValue("users:1", "x", null);
+        var orchestrator = new CacheOrchestrator(l1, l2);
+        var descriptor = CreateDescriptor();
+
+        var holder = await descriptor.Lock!.AcquireAsync("users:1");
+        await Assert.That(holder!.Acquired).IsTrue();
+
+        var evictTask = orchestrator.EvictAsync(descriptor, 1);
+        await Task.Delay(100);
+        await Assert.That(evictTask.IsCompleted).IsFalse();
+
+        await holder.DisposeAsync();
+        var removed = await evictTask;
+
+        await Assert.That(removed).IsTrue();
+        await Assert.That(l1.Exists("users:1")).IsFalse();
+        await Assert.That(l2.Data.ContainsKey("users:1")).IsFalse();
+    }
+
+    [Test]
+    public async Task ReloadAsync_WhenLoaderReturnsNull_ShouldEvictExistingValue()
+    {
+        var l1 = new FakeL1Store();
+        var l2 = new FakeL2Store();
+        var orchestrator = new CacheOrchestrator(l1, l2);
+        var descriptor = CreateDescriptor();
+
+        await orchestrator.PutAsync(descriptor, 1, "old");
+        var loader = new DelegateLoader(_ => null);
+
+        var result = await orchestrator.ReloadAsync(descriptor, loader, 1);
+
+        await Assert.That(result).IsNull();
+        await Assert.That(l1.Exists("users:1")).IsFalse();
+        await Assert.That(l2.Data.ContainsKey("users:1")).IsFalse();
+    }
+
+    [Test]
+    public async Task PutIfAbsentAsync_WithoutL2_ShouldRespectExistingL1Entry()
+    {
+        var l1 = new FakeL1Store();
+        var orchestrator = new CacheOrchestrator(l1, l2: null);
+        var descriptor = CreateDescriptor();
+
+        var first = await orchestrator.PutIfAbsentAsync(descriptor, 1, "first");
+        var second = await orchestrator.PutIfAbsentAsync(descriptor, 1, "second");
+
+        await Assert.That(first).IsTrue();
+        await Assert.That(second).IsFalse();
+        await Assert.That(l1.GetValue("users:1").Value).IsEqualTo("first");
+    }
+
+    private sealed class FakeInvalidationBus : ICacheInvalidationBus
+    {
+        public ConcurrentQueue<InvalidationMessage> Messages { get; } = new();
+
+        public Task PublishAsync(InvalidationMessage message, CancellationToken cancellationToken = default)
+        {
+            Messages.Enqueue(message);
+            return Task.CompletedTask;
+        }
+
+        public Task<bool> SubscribeAsync(Func<InvalidationMessage, Task> handler, CancellationToken cancellationToken = default)
+            => Task.FromResult(true);
+    }
+
     private sealed class FakeL1Store : IL1CacheStore
     {
         private sealed record Entry(object? Value, bool IsNull);
 
         private readonly ConcurrentDictionary<string, Entry> _data = new();
 
+        public ConcurrentDictionary<string, TimeSpan?> Ttls { get; } = new();
+
         public L1Entry GetValue(string key) =>
             _data.TryGetValue(key, out var entry)
                 ? new L1Entry(true, entry.IsNull, entry.Value)
                 : L1Entry.NotFound;
 
-        public void SetValue(string key, object? value, TimeSpan? ttl) =>
+        public void SetValue(string key, object? value, TimeSpan? ttl)
+        {
             _data[key] = new Entry(value, value is null);
+            Ttls[key] = ttl;
+        }
 
         public void Remove(string key) => _data.TryRemove(key, out _);
 
@@ -189,11 +392,14 @@ public class CacheOrchestratorTests
     {
         public Dictionary<string, byte[]> Data { get; } = new();
 
+        /// <summary>模拟 Redis GET+PTTL 返回的剩余 TTL；null 表示未知。</summary>
+        public TimeSpan? RemainingTtl { get; set; }
+
         public Task<StoreEntry> GetAsync(string key, CancellationToken cancellationToken = default)
         {
             return Task.FromResult(
                 Data.TryGetValue(key, out var payload)
-                    ? new StoreEntry(true, payload)
+                    ? new StoreEntry(true, payload, RemainingTtl)
                     : StoreEntry.NotFound);
         }
 
@@ -220,7 +426,7 @@ public class CacheOrchestratorTests
             foreach (var key in keys)
             {
                 result[key] = Data.TryGetValue(key, out var payload)
-                    ? new StoreEntry(true, payload)
+                    ? new StoreEntry(true, payload, RemainingTtl)
                     : StoreEntry.NotFound;
             }
 
